@@ -1,0 +1,14 @@
+# Every alert goes to the "ARIA operator" contact point, which
+# monitoring/grafana/start.sh provisions from ALERT_WEBHOOK_URL and
+# ALERT_EMAIL_TO. Without a usable recipient start.sh leaves this file out,
+# since a policy naming a missing contact point stops Grafana.
+apiVersion: 1
+policies:
+  - orgId: 1
+    receiver: ARIA operator
+    group_by:
+      - grafana_folder
+      - alertname
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h

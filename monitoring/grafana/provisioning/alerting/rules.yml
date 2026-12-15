@@ -1,0 +1,133 @@
+# Alerts on the errors that stop a change (DEV-358). Each rule matches the
+# fixed text the code logs, in the API and worker containers only; the tests
+# in api/tests/test_monitoring_alerts_and_retention.py and
+# worker/tests/test_worker_error_alert_lines.py apply these filters to the
+# lines the real code writes. One event raises one alert: a claim not recorded
+# is left out of the history and worker task rules.
+#
+# No dollar sign anywhere in this file: Grafana replaces a dollar sign followed
+# by a name, in provisioning files, with an environment value. Alerts carry fixed text only, never a log line.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: ARIA errors that stop a change
+    folder: ARIA
+    interval: 1m
+    rules:
+      - uid: aria-history-not-written
+        title: Activity history entry not written
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: loki
+            model:
+              refId: A
+              editorMode: code
+              queryType: instant
+              expr: 'sum(count_over_time({container=~"datastrat_(api|worker)"} |= "Activity history entry not written: assessment " [5m]))'
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'A change was refused because its activity history entry could not be written.'
+          description: 'Search the API and worker logs in Grafana Explore for "Activity history entry not written" to find the assessment, event and error type. An alert named DatasourceError means Grafana could not read the logs (Loki did not answer), not that this error happened.'
+      - uid: aria-claim-not-recorded
+        title: Review claim not recorded
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: loki
+            model:
+              refId: A
+              editorMode: code
+              queryType: instant
+              expr: 'sum(count_over_time({container=~"datastrat_(api|worker)"} |= "Activity history entry not written: claim " [5m]))'
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'An officer''s review claim was refused (ClaimNotRecorded) because its activity history entry could not be written.'
+          description: 'Search the worker logs in Grafana Explore for "Activity history entry not written: claim" to find the claim, assessment and error type. An alert named DatasourceError means Grafana could not read the logs (Loki did not answer), not that this error happened.'
+      - uid: aria-worker-task-failed
+        title: Worker task failed
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: loki
+            model:
+              refId: A
+              editorMode: code
+              queryType: instant
+              expr: 'sum(count_over_time({container=~"datastrat_(api|worker)"} |= "Worker task failed: task " != ": ClaimNotRecorded" [5m]))'
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'A background task in the worker failed.'
+          description: 'Search the worker logs in Grafana Explore for "Worker task failed" to find the task name, task id and error type. An alert named DatasourceError means Grafana could not read the logs (Loki did not answer), not that this error happened.'

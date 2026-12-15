@@ -1,3 +1,14 @@
+# Security boundary (DEV-170): every container logs to json-file, tagged with its
+# name. Promtail reads these files read-only and takes the tag as the `container`
+# label the alert rules select on, so it needs no Docker socket. Pinned here so a
+# host default such as journald cannot silently stop log collection.
+x-logging: &logging
+  driver: json-file
+  options:
+    tag: "{{.Name}}"
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # ---------------------------------------------------------------------------
   # API Gateway & Chat Service (FastAPI)
@@ -8,6 +19,7 @@ services:
   api:
     image: ghcr.io/datastrat-ai/datastrat_ai-api:${APP_VERSION:-latest}
     container_name: datastrat_api
+    logging: *logging
     ports:
       - "${HOST_BIND_IP:-127.0.0.1}:8000:8000"
     environment:
@@ -17,11 +29,12 @@ services:
       - DB_USER=${DB_USER:-datastrat}
       - DB_PASS=${DB_PASS:-datastrat}
       - DB_NAME=${DB_NAME:-datastrat}
-      - REDIS_URL=${REDIS_URL:-}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379/0}
       - REDIS_HOST=${REDIS_HOST:-redis}
       - REDIS_PORT=${REDIS_PORT:-6379}
       - QDRANT_URL=${QDRANT_URL:-}
       - QDRANT_HOST=${QDRANT_HOST:-qdrant}
+      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
       - STORAGE_ENDPOINT_URL=${STORAGE_ENDPOINT_URL:-}
       - S3_ENDPOINT_URL=${STORAGE_ENDPOINT_URL:-}
       - STORAGE_HOST=${STORAGE_HOST:-minio}
@@ -45,9 +58,14 @@ services:
       - LLM_API_KEY=${LLM_API_KEY}
       - LLM_MODEL=${LLM_MODEL}
       - LLM_BASE_URL=${LLM_BASE_URL}
-      - ENVIRONMENT=${ENVIRONMENT:-development}
+      # Fail closed: fixed, and deliberately not read from .env. Every .env the
+      # installer wrote before this change says ENVIRONMENT=development, so
+      # honouring it would leave existing installations in development mode.
+      # Only docker-compose.dev.yml switches development behaviour on.
+      - ENVIRONMENT=production
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - COOKIE_DOMAIN=${COOKIE_DOMAIN:-}
+      - LICENSED_FRAMEWORKS=${LICENSED_FRAMEWORKS:-dcam}
     depends_on:
       db_init:
         condition: service_completed_successfully
@@ -74,6 +92,7 @@ services:
   worker:
     image: ghcr.io/datastrat-ai/datastrat_ai-worker:${APP_VERSION:-latest}
     container_name: datastrat_worker
+    logging: *logging
     environment:
       - DATABASE_URL=${DATABASE_URL:-}
       - DB_HOST=${DB_HOST:-postgres}
@@ -81,11 +100,12 @@ services:
       - DB_USER=${DB_USER:-datastrat}
       - DB_PASS=${DB_PASS:-datastrat}
       - DB_NAME=${DB_NAME:-datastrat}
-      - REDIS_URL=${REDIS_URL:-}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379/0}
       - REDIS_HOST=${REDIS_HOST:-redis}
       - REDIS_PORT=${REDIS_PORT:-6379}
       - QDRANT_URL=${QDRANT_URL:-}
       - QDRANT_HOST=${QDRANT_HOST:-qdrant}
+      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
       - STORAGE_ENDPOINT_URL=${STORAGE_ENDPOINT_URL:-http://minio:9000}
       - S3_ENDPOINT_URL=${STORAGE_ENDPOINT_URL:-http://minio:9000}
       - STORAGE_HOST=${STORAGE_HOST:-minio}
@@ -101,6 +121,7 @@ services:
       - LLM_BASE_URL=${LLM_BASE_URL}
       - CELERY_CONCURRENCY=${CELERY_CONCURRENCY:-2}
       - CELERY_MAX_TASKS_PER_CHILD=${CELERY_MAX_TASKS_PER_CHILD:-10}
+      - LICENSED_FRAMEWORKS=${LICENSED_FRAMEWORKS:-dcam}
     depends_on:
       db_init:
         condition: service_completed_successfully
@@ -119,6 +140,7 @@ services:
   ui:
     image: ghcr.io/datastrat-ai/datastrat_ai-ui:${APP_VERSION:-latest}
     container_name: datastrat_ui
+    logging: *logging
     environment:
       - PORT=3000
       - TURBOPACK=0
@@ -136,6 +158,7 @@ services:
   zitadel_volume_init:
     image: alpine
     container_name: datastrat_zitadel_volume_init
+    logging: *logging
     command: sh -c "chmod 777 /machinekey && echo 'Volume permissions set'"
     volumes:
       - zitadel_machinekey:/machinekey
@@ -146,6 +169,7 @@ services:
   zitadel:
     image: ghcr.io/zitadel/zitadel:v2.54.3
     container_name: datastrat_zitadel
+    logging: *logging
     command: start-from-init --masterkeyFromEnv --tlsMode ${AUTH_TLS_MODE:-disabled}
     depends_on:
       zitadel_volume_init:
@@ -191,6 +215,7 @@ services:
   zitadel_init:
     image: ghcr.io/datastrat-ai/datastrat_ai-zitadel-init:${APP_VERSION:-latest}
     container_name: datastrat_zitadel_init
+    logging: *logging
     depends_on:
       zitadel:
         condition: service_started
@@ -213,6 +238,7 @@ services:
   zitadel_db:
     image: postgres:15-alpine
     container_name: datastrat_zitadel_db
+    logging: *logging
     environment:
       POSTGRES_USER: zitadel
       POSTGRES_PASSWORD: ${ZITADEL_DB_PASSWORD:-zitadel_secure_password}
@@ -236,11 +262,28 @@ services:
   redis:
     image: redis:7-alpine
     container_name: datastrat_redis
+    logging: *logging
     profiles: [ "local-storage" ]
     ports:
       - "${HOST_BIND_IP:-127.0.0.1}:6379:6379"
+    # Security boundary: every client needs the password. It goes into an
+    # owner-only file, never onto the command line, which every host user can
+    # read; without one Redis does not start. No fallback, and no `:?` either:
+    # an install with an external Redis does not set it.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - >-
+        [ -n "$$REDIS_PASSWORD" ] || { echo "ERROR: REDIS_PASSWORD is not set in .env, run ./update.sh. Redis is not started." >&2; exit 1; };
+        umask 077;
+        printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" > /tmp/redis.conf;
+        chown redis:redis /tmp/redis.conf;
+        exec docker-entrypoint.sh redis-server /tmp/redis.conf
     healthcheck:
-      test: [ "CMD", "redis-cli", "ping" ]
+      # redis-cli exits 0 on a refused command too: only PONG counts.
+      test: [ "CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -250,6 +293,7 @@ services:
   postgres:
     image: postgres:15-alpine
     container_name: datastrat_postgres
+    logging: *logging
     profiles: [ "local-storage" ]
     environment:
       POSTGRES_USER: ${DB_USER:-datastrat}
@@ -270,6 +314,7 @@ services:
   db_init:
     image: ghcr.io/datastrat-ai/datastrat_ai-db-init:${APP_VERSION:-latest}
     container_name: datastrat_db_init
+    logging: *logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -287,10 +332,24 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.8.0
     container_name: datastrat_qdrant
+    logging: *logging
     profiles: [ "local-storage" ]
     ports:
       - "${HOST_BIND_IP:-127.0.0.1}:6333:6333"
       - "${HOST_BIND_IP:-127.0.0.1}:6334:6334"
+    # Security boundary: Qdrant refuses every call without this key. No fallback
+    # and no keyless mode: an empty key would start Qdrant with none, so it is
+    # refused here, when the container starts (no `:?`: CI validates compose
+    # with the example .env, which holds no secret). The image's own entrypoint
+    # then starts Qdrant.
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        [ -n "$$QDRANT__SERVICE__API_KEY" ] || { echo "ERROR: QDRANT_API_KEY is not set in .env, run ./update.sh. Qdrant is not started without a key." >&2; exit 1; };
+        exec ./entrypoint.sh
     volumes:
       - qdrant_data:/qdrant/storage
     networks:
@@ -299,6 +358,7 @@ services:
   minio:
     image: pgsty/minio:latest
     container_name: datastrat_minio
+    logging: *logging
     profiles: [ "local-storage" ]
     ports:
       - "${HOST_BIND_IP:-127.0.0.1}:9000:9000"
@@ -320,6 +380,7 @@ services:
   minio_init:
     image: pgsty/mc:latest
     container_name: datastrat_minio_init
+    logging: *logging
     profiles: [ "local-storage" ]
     depends_on:
       minio:
@@ -348,19 +409,21 @@ services:
   nginx:
     image: ghcr.io/datastrat-ai/datastrat_ai-nginx:${APP_VERSION:-latest}
     container_name: datastrat_nginx
+    logging: *logging
     ports:
       - "80:80"
-      - "8080:8080"
+      # Security boundary: 8080 is Zitadel over plain HTTP for a localhost
+      # install; users of a named install reach Zitadel through 80/443 only.
+      - "${HOST_BIND_IP:-127.0.0.1}:8080:8080"
       - "443:443"
     volumes:
       - ${SSL_CERT_PATH:-./certs/datastrat.crt}:/etc/nginx/ssl/cert.pem:ro
       - ${SSL_KEY_PATH:-./certs/datastrat.key}:/etc/nginx/ssl/key.pem:ro
-      - ./nginx/ssl.conf:/etc/nginx/conf.d/ssl.conf:ro
+      - ./nginx/ssl.conf:/etc/nginx/tls/ssl.conf:ro
       - ./nginx/headers.map:/etc/nginx/conf.d/headers.map:ro
     depends_on:
       - ui
       - api
-      - grafana
     networks:
       - frontend_net
       - backend_net
@@ -371,8 +434,16 @@ services:
   loki:
     image: grafana/loki:2.9.4
     container_name: datastrat_loki
+    logging: *logging
+    # start.sh refuses a retention under 90 days before Loki starts.
+    entrypoint: ["sh", "/etc/loki/start.sh"]
+    environment:
+      - LOKI_RETENTION_PERIOD=${LOKI_RETENTION_PERIOD:-365d}
     volumes:
       - ./monitoring/loki-config.yml:/etc/loki/local-config.yaml:ro
+      - ./monitoring/loki/start.sh:/etc/loki/start.sh:ro
+      - ./monitoring/loki/retention.sh:/etc/loki/retention.sh:ro
+      - loki_data:/loki
     command: -config.file=/etc/loki/local-config.yaml
     networks:
       - backend_net
@@ -380,10 +451,16 @@ services:
   promtail:
     image: grafana/promtail:2.9.4
     container_name: datastrat_promtail
+    logging: *logging
+    # start.sh refuses to start when no container log is readable.
+    entrypoint: ["sh", "/etc/promtail/start.sh"]
     volumes:
       - ./monitoring/promtail-config.yml:/etc/promtail/config.yml:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./monitoring/promtail/start.sh:/etc/promtail/start.sh:ro
+      # Security boundary (DEV-170): log files only, read-only; never the Docker
+      # socket, whose API gives control of every container (":ro" does not limit it).
+      - ${DOCKER_CONTAINERS_DIR:-/var/lib/docker/containers}:/var/lib/docker/containers:ro
+      - promtail_positions:/var/lib/promtail
     command: -config.file=/etc/promtail/config.yml
     depends_on:
       - loki
@@ -393,15 +470,31 @@ services:
   grafana:
     image: grafana/grafana:10.2.3
     container_name: datastrat_grafana
+    logging: *logging
+    # Security boundary: Grafana is an admin plane and is not on the public front
+    # door (nginx). Operators reach it on the host, through an SSH tunnel from
+    # their own machine: ssh -L 3001:127.0.0.1:3001 <server>, then
+    # http://localhost:3001/ (the root URL below, also used in alert links).
+    ports:
+      - "${HOST_BIND_IP:-127.0.0.1}:3001:3000"
+    # start.sh adds the alert contact point for the recipients set below.
+    entrypoint: ["sh", "/etc/grafana/start.sh"]
     environment:
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+      - ALERT_EMAIL_TO=${ALERT_EMAIL_TO:-}
+      - ALERT_SMTP_HOST=${ALERT_SMTP_HOST:-}
+      - ALERT_SMTP_USER=${ALERT_SMTP_USER:-}
+      - ALERT_SMTP_PASSWORD=${ALERT_SMTP_PASSWORD:-}
+      - ALERT_SMTP_FROM=${ALERT_SMTP_FROM:-}
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
-      - GF_SERVER_SERVE_FROM_SUB_PATH=true
-      - GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s/grafana/
+      # No fallback: start.sh refuses a missing or known password (deploy.sh and update.sh generate one).
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
+      - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3001/}
       - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
       - grafana_data:/var/lib/grafana
-      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning-src:ro
+      - ./monitoring/grafana/start.sh:/etc/grafana/start.sh:ro
     depends_on:
       - loki
     networks:
@@ -415,6 +508,8 @@ volumes:
   zitadel_config:
   zitadel_machinekey:
   grafana_data:
+  loki_data:
+  promtail_positions:
 
 networks:
   frontend_net:

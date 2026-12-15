@@ -1,31 +1,18 @@
 # Production Deployment Override
 # Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# Log driver, tag and rotation are set for every service in docker-compose.yml
+# (Promtail depends on them); this file does not change them.
 
 services:
   api:
     restart: unless-stopped
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   worker:
     restart: unless-stopped
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   ui:
     restart: unless-stopped
     command: npm run start
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   zitadel:
     restart: unless-stopped
@@ -38,27 +25,12 @@ services:
 
   loki:
     restart: unless-stopped
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   promtail:
     restart: unless-stopped
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   grafana:
     restart: unless-stopped
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   # Note: 
   # Storage containers (Postgres, Redis, MinIO, Qdrant) are omitted here.
